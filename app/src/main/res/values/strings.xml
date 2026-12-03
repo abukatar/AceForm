@@ -1,0 +1,69 @@
+<resources>
+    <string name="app_name">AceForm</string>
+    <string name="tagline">Precision AI Tennis Swing Coach</string>
+    <string name="nav_coach">Coach</string>
+    <string name="nav_history">Sessions</string>
+    <string name="nav_drills">Drills</string>
+
+    <string name="action_pick_video">Choose Swing Video</string>
+    <string name="action_record_video">Record Swing</string>
+    <string name="action_analyze_swing">Analyze Swing Pattern</string>
+    <string name="action_change_video">Swap Video</string>
+    <string name="action_retry">Try Again</string>
+    <string name="action_back">Back</string>
+    <string name="action_delete">Delete</string>
+
+    <string name="coach_hero_title">Film Your Swing. Master Your Mechanics.</string>
+    <string name="coach_hero_subtitle">Upload or record 3–15s court footage for instant biomechanics scoring, stroke fixes, and tailored drills.</string>
+    <string name="stroke_type_label">Stroke Focus</string>
+    <string name="handedness_label">Dominant Hand</string>
+    <string name="focus_note_label">Goal or Felt Issue (Optional)</string>
+    <string name="focus_note_hint">e.g., Late contact on high balls, rushing serve toss</string>
+
+    <string name="analyzing_title">Analyzing Swing Kinematics…</string>
+    <string name="analyzing_subtitle">Inspecting stance, coil, lag, contact point, and follow-through</string>
+
+    <string name="history_empty_title">No Swing Sessions Yet</string>
+    <string name="history_empty_body">Analyze your first recorded tennis swing from the Coach tab to track form scores and progression over time.</string>
+    <string name="drills_empty_title">Your Training Plan Is Clear</string>
+    <string name="drills_empty_body">Personalized on-court and shadow drills from your swing analyses will appear here so you can log reps and master each cue.</string>
+
+    <string name="cd_hero_court">Twilight tennis court baseline</string>
+    <string name="cd_empty_swing">Tennis swing trajectory graphic</string>
+    <string name="cd_drill_court">Tennis court tactical drill diagram</string>
+    <string name="cd_play_pause">Play or pause swing video</string>
+    <string name="cd_slow_motion">Cycle playback speed</string>
+    <string name="action_live_coach">Live Coach</string>
+    <string name="live_coach_title">Real-Time Drill Coach</string>
+    <string name="live_coach_permission_title">Camera Access Needed for Live Feedback</string>
+    <string name="live_coach_permission_body">AceForm analyzes your posture locally on-device using your camera to track alignment and play a chime when your form locks in.</string>
+    <string name="action_grant_camera">Enable Camera</string>
+    <string name="action_finish_log_set">Finish &amp; Log Set</string>
+    <string name="action_grade_legend">Grades</string>
+    <string name="grade_legend_title">Swing Grade Progression</string>
+    <string name="grade_legend_subtitle">Ranked from Pro Form (highest) down to Novice</string>
+    <string name="action_got_it">Got It</string>
+    <string name="cd_open_grade_legend">View swing grade progression legend</string>
+    <string name="cd_close_grade_legend">Close grade legend</string>
+    <string name="action_reanalyze">Re-analyze</string>
+    <string name="cd_reanalyze_swing">Re-analyze swing phases and score</string>
+    <string name="reanalyzing_title">Re-detecting swing phases &amp; score…</string>
+    <string name="reanalyzing_subtitle">Scanning body motion to isolate the active swing and re-score all 5 phases</string>
+    <string name="app_version_badge">v%1$s</string>
+    <string name="app_version_footer">Installed version %1$s (Build %2$d)</string>
+    <string name="action_analyze_at_timestamp">Analyze swing at %1$s</string>
+    <string name="action_bulk_reevaluate">Re-evaluate</string>
+    <string name="action_select_all">Select All</string>
+    <string name="action_clear_selection">Clear</string>
+    <string name="action_stop_bulk">Stop</string>
+    <string name="cd_bulk_reevaluate">Bulk re-evaluate saved swing sessions</string>
+    <string name="cd_dismiss_banner">Dismiss status banner</string>
+    <string name="label_no_saved_clip">No saved video</string>
+    <string name="label_reevaluating_session">Re-evaluating…</string>
+    <string name="action_set_baseline">Set as Baseline</string>
+    <string name="label_pinned_baseline">Pinned Baseline</string>
+    <string name="badge_baseline">BASELINE</string>
+    <string name="cd_toggle_baseline">Pin or unpin session as baseline reference</string>
+    <string name="section_form_checkpoints">Form Checkpoints</string>
+    <string name="label_vs_baseline">Compared to Baseline</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "AceForm",
+  "description": "AI tennis swing coach that analyzes recorded swing footage to score mechanics, surface targeted coaching feedback, and generate personalized training drills.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
