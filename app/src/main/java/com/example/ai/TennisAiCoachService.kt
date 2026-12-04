@@ -13,7 +13,9 @@ import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseStoppedException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.SerializationException
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
@@ -22,8 +24,6 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -33,8 +33,9 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val TAG = "TennisAiCoachService"
-private const val PRIMARY_TIMEOUT_MS = 45_000L
-private const val FALLBACK_TIMEOUT_MS = 30_000L
+private const val PRIMARY_VIDEO_TIMEOUT_MS = 26_000L
+private const val PRIMARY_FRAMES_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -51,8 +52,10 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 )
 
 /**
- * Visual + numeric context from the player's pinned Baseline Anchor session of the same stroke family.
- * When attached, Gemini compares the evaluated swing directly phase-by-phase against this fixed visual ruler.
+ * High-res side-by-side comparison pairs + saved scores from the player's pinned Baseline Anchor session.
+ * IMPORTANT: Saved baseline scores are NEVER shown to the AI prompt (eliminating anchoring/copying bias);
+ * instead Gemini compares LEFT (Baseline) vs RIGHT (New Swing) blindly and outputs structured phase deltas,
+ * which are calibrated deterministically against the baseline's saved scores in code.
  */
 data class ReferenceAnchorContext(
     val strokeType: String,
@@ -63,7 +66,23 @@ data class ReferenceAnchorContext(
     val contactScore: Int,
     val followThroughScore: Int,
     val checkpoints: List<SwingCheckpoint>,
-    val stripJpegBytes: ByteArray
+    val comparisonPairs: List<PhaseComparisonPair>
+)
+
+/**
+ * Blind side-by-side visual comparison deltas (-2=MuchWorse, -1=Worse, 0=Similar, +1=Better, +2=MuchBetter)
+ * observed directly from the 4 high-res LEFT (Baseline) vs RIGHT (New Swing) phase images.
+ */
+internal data class BaselinePhaseDeltas(
+    val stanceDelta: Int,
+    val coilDelta: Int,
+    val lagDelta: Int,
+    val contactDelta: Int,
+    val finishDelta: Int,
+    val coilDiff: String = "",
+    val lagDiff: String = "",
+    val contactDiff: String = "",
+    val finishDiff: String = ""
 )
 
 internal data class ParsedCoachPass(
@@ -71,6 +90,7 @@ internal data class ParsedCoachPass(
     val detectedStroke: String,
     val summary: String,
     val anchorComparisonNote: String,
+    val baselineDeltas: BaselinePhaseDeltas? = null,
     val rawStance: SubMetric,
     val rawUnitTurn: SubMetric,
     val rawSwingPath: SubMetric,
@@ -109,11 +129,11 @@ class TennisAiCoachService {
 
     private val improvementSchema = Schema.obj(
         properties = mapOf(
-            "title" to Schema.string(description = "Short actionable fix title"),
+            "title" to Schema.string(description = "Short actionable fix title grounded in a specific mechanic visible in THIS single clip"),
             "priority" to Schema.string(description = "Priority: High, Medium, or Low"),
-            "issue" to Schema.string(description = "Mechanical issue observed in the clip"),
-            "coachingCue" to Schema.string(description = "Short physical cue to apply on court"),
-            "targetMetric" to Schema.string(description = "Target biomechanics pillar")
+            "issue" to Schema.string(description = "Specific body/racket position actually observed in THIS single swing (NEVER mention variance across multiple repetitions)"),
+            "coachingCue" to Schema.string(description = "Short, concrete physical cue to improve the observed position (never instruct something the player is already visibly doing well)"),
+            "targetMetric" to Schema.string(description = "Exact matching biomechanics pillar (Stance & Balance, Unit Turn & Coil, Swing Path & Lag, Contact Point, or Follow-Through)")
         )
     )
 
@@ -143,19 +163,50 @@ class TennisAiCoachService {
         )
     )
 
+    private val deltaValues = listOf("MuchWorse", "Worse", "Similar", "Better", "MuchBetter")
+
+    private val baselineComparisonSchema = Schema.obj(
+        properties = mapOf(
+            "stanceDelta" to Schema.enumeration(
+                values = deltaValues,
+                description = "How RIGHT (New Swing) stance width, knee bend, and upward leg drive compare to LEFT (Baseline)"
+            ),
+            "coilDelta" to Schema.enumeration(
+                values = deltaValues,
+                description = "How RIGHT (New Swing) Trophy pose / hitting-elbow bend angle compares to LEFT (Baseline)"
+            ),
+            "lagDelta" to Schema.enumeration(
+                values = deltaValues,
+                description = "How RIGHT (New Swing) behind-the-back racket drop depth compares to LEFT (Baseline)"
+            ),
+            "contactDelta" to Schema.enumeration(
+                values = deltaValues,
+                description = "How RIGHT (New Swing) contact height, arm extension, and balance compare to LEFT (Baseline)"
+            ),
+            "finishDelta" to Schema.enumeration(
+                values = deltaValues,
+                description = "How RIGHT (New Swing) cross-body wrap and athletic forward landing compare to LEFT (Baseline)"
+            ),
+            "visualDiffSummary" to Schema.string(
+                description = "1-2 concise user-facing sentences comparing this swing vs your baseline in Trophy elbow bend, racket drop depth, and finish (do NOT say 'on the left' or 'on the right')"
+            )
+        )
+    )
+
     private val swingReportSchema = Schema.obj(
         properties = mapOf(
             "isValidSwing" to Schema.boolean(description = "True if a real tennis swing is clearly visible; false if only camera setup, walking, or cropped non-swing footage"),
             "detectedStroke" to Schema.string(description = "Detected tennis stroke, e.g. Serve, Topspin Forehand, Backhand"),
             "phaseTimestampsSeconds" to phaseTimestampsSchema,
+            "baselineComparison" to baselineComparisonSchema,
             "checkpoints" to Schema.array(
                 items = checkpointSchema,
                 description = "All 10 concrete biomechanical checkpoints (2 per pillar, one for each checkpoint id)"
             ),
-            "anchorComparisonNote" to Schema.string(description = "If a Pinned Baseline Strip was provided, 1 concise sentence explaining how this swing compares visually to the Baseline; otherwise empty string"),
+            "anchorComparisonNote" to Schema.string(description = "If side-by-side Baseline comparison pairs were provided, 1-2 factual user-facing sentences comparing 'this swing' vs 'your baseline' without saying 'on the left/right'; otherwise empty string"),
             "overallScore" to Schema.integer(description = "Overall biomechanics score from 0 to 100"),
             "scoreTier" to Schema.string(description = "Skill grade: Novice (0-39), Recreational (40-54), Intermediate (55-64), Intermediate Club (65-72), Competitive Club (73-79), Advanced Competitive (80-86), Tournament (87-93), or Pro Form (94-100)"),
-            "summary" to Schema.string(description = "Concise 2-sentence overall coaching assessment"),
+            "summary" to Schema.string(description = "Concise 2-sentence overall coaching assessment matching the actual score tier (never call a 65-79 club serve 'tournament-level' or 'pro-level')"),
             "stanceAndBalance" to subMetricSchema,
             "unitTurnAndCoil" to subMetricSchema,
             "swingPathAndLag" to subMetricSchema,
@@ -167,14 +218,14 @@ class TennisAiCoachService {
             ),
             "improvements" to Schema.array(
                 items = improvementSchema,
-                description = "2 to 3 prioritized improvement suggestions"
+                description = "2 to 3 concrete improvements tied strictly to the lowest-rated checkpoints visible in THIS single clip"
             ),
             "personalizedDrills" to Schema.array(
                 items = drillSchema,
                 description = "3 mechanically DISTINCT personalized drills, each targeting a different biomechanics pillar"
             )
         ),
-        optionalProperties = listOf("phaseTimestampsSeconds", "anchorComparisonNote")
+        optionalProperties = listOf("phaseTimestampsSeconds", "baselineComparison", "anchorComparisonNote")
     )
 
     private val coachSystemInstruction = content {
@@ -190,17 +241,18 @@ class TennisAiCoachService {
             STEP 1 — EXACT 5 PHASE TIMESTAMPS (phaseTimestampsSeconds, matching original clip timestamps on frame badges):
             - readySec: calm pre-toss / split-step setup before arms lift.
             - coilSec: poised Trophy Pose (serve) or coiled Unit Turn (groundstroke).
-            - lagSec: deepest Racket Drop / Lag slot (on serves: hitting elbow high with racket head hanging vertically downward behind the shoulder/back right before upward acceleration).
+            - lagSec: deepest Racket Drop / Lag slot (on serves: 0.10s–0.35s BEFORE contact, when hitting elbow is high and racket head hangs vertically downward behind the back—NEVER the same timestamp as contactSec!).
             - contactSec: true Ball Contact / peak overhead or forward extension (tossing arm already pulled down on serves).
             - finishSec: full cross-body Follow-Through & landing recovery after contact.
 
-            STEP 2 — REFERENCE BASELINE COMPARISON (HIGHEST PRIORITY WHEN PROVIDED):
-            If a "PINNED BASELINE ANCHOR" 5-phase visual strip and its saved scores/checkpoints are provided:
-            - Compare this new swing DIRECTLY phase-by-phase against the Baseline strip!
-            - If a phase looks visually nearly identical to the Baseline, give the SAME checkpoint rating and keep that pillar within ±2 points of the Baseline.
-            - If a phase is visibly cleaner, deeper, more patient, more extended, or more balanced than the Baseline, upgrade its checkpoint rating and score it clearly higher.
-            - If a phase is visibly weaker, stiffer, more rushed, or shorter than the Baseline, downgrade its checkpoint rating and score it clearly lower.
-            - Write a concise, factual 1-sentence visual comparison in anchorComparisonNote (if no Baseline was provided, return "").
+            STEP 2 — BLIND SIDE-BY-SIDE BASELINE COMPARISON (HIGHEST PRIORITY WHEN PROVIDED):
+            If 4 side-by-side comparison images (LEFT = BASELINE, RIGHT = NEW SWING) are attached:
+            - CRITICAL ANTI-BIAS RULE: Both sides show the SAME player on a similar court. NEVER assume they look the same! Inspect the actual joint geometry on LEFT vs RIGHT pixel-by-pixel!
+            - COIL / TROPHY pair: Inspect the hitting arm on BOTH sides AND check BOTH Early Trophy and Peak Trophy freeze-frames of the new swing. A true bent-elbow Trophy holds the hitting elbow out to the side near shoulder height (~90°–115° L-shape). A straight-arm "flagpole" lift shoots the hitting hand and elbow high overhead with a nearly straight arm during the toss—NEVER call a straight-arm flagpole lift a "90-degree Trophy L-shape" and NEVER be fooled by the elbow folding right before the racket drop! Only rate coilDelta Better/MuchBetter when the new swing genuinely bends the hitting elbow cleaner during the core Trophy hold than baseline; if BOTH show a straight/high flagpole arm, coilDelta is Similar (or Worse if stiffer).
+            - RACKET DROP / LAG pair: Inspect BOTH the LAG comparison card AND all chronological frames right before contact (fast, confident serves often hit their deepest vertical back-drop ~0.10s–0.15s before contact!). Judge drop depth from the DEEPEST vertical drop visible across ALL frames.
+            - CONTACT pair: Compare overhead extension height, straightness of hitting arm, and upward body drive on LEFT vs RIGHT.
+            - FINISH pair: If LEFT finishes standing straight upright flat-footed while RIGHT leans forward athletically onto the front leg with a cross-body arm wrap, RIGHT is MuchBetter!
+            - Fill baselineComparison FIRST with specific visual evidence before scoring the 10 checkpoints, and summarize the real visual differences in anchorComparisonNote (if no comparison pairs were provided, return "").
 
             STEP 3 — CAMERA-ANGLE FAIRNESS:
             Judge true 3D body mechanics equally from front, 3/4, and side camera angles:
@@ -214,17 +266,17 @@ class TennisAiCoachService {
 
             STEP 4 — 10 TRANSPARENT MICRO-CHECKPOINTS (4-LEVEL ANTI-INFLATION SCALE):
             CRITICAL: Do NOT hand out "Solid" out of politeness just because the player made contact with the ball! Use all 4 levels strictly and honestly:
-            - NeedsWork (0): Missing or clearly flawed mechanic (e.g., straight/stiff hitting arm held out or straight up in Trophy without an athletic elbow bend; no behind-the-back racket drop / horizontal frying-pan push; low cramped bent-elbow contact; standing straight upright flat-footed with feet together or stopping on the hitting side).
-            - Developing (1): Basic recreational attempt with clear mechanical leaks (e.g., rushed Trophy, shallow behind-the-head drop, modest knee dip with weak upward launch, slightly cramped/off-balance contact, partial upright follow-through). This is the honest rating for developing/recreational mechanics!
-            - Solid (2): Clean, repeatable club-level mechanics (genuine bent-elbow Trophy hold, real behind-the-back drop, tall contact reach, clear cross-body wrap).
-            - Strong (3): Athletic, patient, deeply sequenced competitive mechanics (deep leg load & explosive upward drive, patient ~90°–120° L-shaped bent-elbow Trophy with shoulder tilt, deep vertical back-scratch racket drop, tall extended overhead contact, full cross-body wrap landing balanced on the front leg).
+            - NeedsWork (0): Missing or clearly flawed mechanic (e.g., straight/stiff hitting arm held straight up in Trophy without an athletic elbow bend; no behind-the-back racket drop / horizontal frying-pan push; low cramped bent-elbow contact; standing straight upright flat-footed with feet together or stopping on the hitting side).
+            - Developing (1): Basic recreational attempt with clear mechanical leaks (e.g., rushed Trophy, shallow behind-the-head drop, stiff narrow stance with zero forward transfer, slightly cramped/off-balance contact, partial upright follow-through). This is the honest rating for developing/recreational mechanics!
+            - Solid (2): Clean, repeatable club-level mechanics (balanced grounded stance & smooth forward transfer, genuine bent-elbow Trophy hold, real vertical behind-the-back drop, tall contact reach, clear cross-body wrap).
+            - Strong (3): Athletic, patient, deeply sequenced competitive mechanics (deep leg load & upward drive, patient ~90°–120° L-shaped bent-elbow Trophy with shoulder tilt, deep vertical back-scratch racket drop, tall extended overhead contact, full cross-body wrap landing balanced on the front leg).
 
             Return EXACTLY ONE entry for each of the 10 IDs:
-            1. stance_load (Stance & Balance): Athletic base & knee/hip load during preparation.
-            2. kinetic_drive (Stance & Balance): Ground-up upward/forward leg drive and weight transfer into the hit.
-            3. prep_poise (Unit Turn & Coil): Controlled toss height & unhurried Trophy hold (serve) or early shoulder turn (groundstroke).
-            4. coil_shape (Unit Turn & Coil): Athletic bent-elbow Trophy L-shape & shoulder tilt (a straight/extended hitting arm in Trophy is ALWAYS NeedsWork or Developing, NEVER Solid/Strong!).
-            5. racket_drop (Swing Path & Lag): Depth and looseness of the behind-the-back racket drop / lag slot (a horizontal/shallow racket behind the shoulder with no vertical drop is NeedsWork/Developing!).
+            1. stance_load (Stance & Balance): Athletic base & knee/hip load during preparation (a wide, confident, balanced grounded stance earns Solid even without a jump!).
+            2. kinetic_drive (Stance & Balance): Smooth ground-up leg drive & forward weight transfer into the hit (a confident grounded serve with clean forward transfer earns Solid; a small jump/upward launch only separates Strong from Solid—do NOT heavily penalize a confident grounded coached serve just for keeping feet planted!).
+            3. prep_poise (Unit Turn & Coil): Controlled toss height, confident rhythm, and unhurried Trophy hold (serve) or early shoulder turn (groundstroke).
+            4. coil_shape (Unit Turn & Coil): Athletic bent-elbow Trophy L-shape & shoulder tilt inspected across BOTH Early Trophy and Peak Trophy frames (if the hitting arm shoots nearly straight up overhead like a flagpole during Trophy lift—even if the elbow later folds right before the drop—rate NeedsWork or Developing, NEVER Solid/Strong! Conversely, a clean ~90°–115° bent elbow held out to the side near shoulder height IS Solid or Strong!).
+            5. racket_drop (Swing Path & Lag): Deepest behind-the-back racket drop visible across ALL pre-contact frames (if ANY frame right before contact shows the elbow high with the racket head hanging vertically straight down behind the back, rate Solid or Strong!).
             6. whip_path (Swing Path & Lag): Smooth elbow-led upward whip / low-to-high acceleration vs stiff pushing motion.
             7. contact_reach (Contact Point): Tall overhead reach / clean out-in-front contact extension (low cramped contact is NeedsWork/Developing!).
             8. contact_balance (Contact Point): Head stability, upward alignment, and athletic balance at contact.
@@ -234,13 +286,20 @@ class TennisAiCoachService {
             Keep each pillar's score aligned with its two checkpoints (sum 0..6):
             - Sum 0 (0+0): 36–44 | Sum 1 (0+1): 44–53 | Sum 2 (1+1): 53–62 | Sum 3 (1+2): 61–71 | Sum 4 (2+2): 70–79 | Sum 5 (2+3): 79–88 | Sum 6 (3+3): 87–96.
 
-            Write all coaching notes and cues in plain, visual everyday language. Always return 3 mechanically distinct drills targeting 3 different pillars.
+            STEP 5 — STRICT SINGLE-CLIP IMPROVEMENT & COPY RULES:
+            - This video shows ONE single swing—NEVER mention "variance across repetitions", "inconsistency across serves", or anything impossible to see in a single clip!
+            - Tie every improvement suggestion directly to the player's lowest-rated checkpoints or a specific visible opportunity in THIS clip (e.g., adding upward leg drive off the court if grounded, deepening shoulder tilt, reaching higher at contact, or stepping further into the court on landing).
+            - Never give a coaching cue telling the player to do something they are ALREADY visibly doing well in the frames (e.g., do not tell them to straighten their tossing arm if their tossing arm is already straight!).
+            - Match targetMetric accurately to the pillar of that fix (e.g., toss/trophy fixes -> "Unit Turn & Coil"; leg drive -> "Stance & Balance"; racket drop -> "Swing Path & Lag").
+            - In anchorComparisonNote and visualDiffSummary, speak naturally to the player using "this swing" vs "your baseline"—NEVER write "on the left" or "on the right".
+            - Keep the summary honest to the actual score tier (never call a 65–79 club serve "tournament-level").
+            - Write all coaching notes and cues in plain, visual everyday language. Always return 3 mechanically distinct drills targeting 3 different pillars.
             """.trimIndent()
         )
     }
 
     private val primaryModel by lazy {
-        buildModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.MEDIUM)
+        buildModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
     }
 
     private val fastFallbackModel by lazy {
@@ -254,7 +313,7 @@ class TennisAiCoachService {
                 responseMimeType = "application/json"
                 responseSchema = swingReportSchema
                 temperature = 0.0f
-                maxOutputTokens = 6144
+                maxOutputTokens = 8192
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
@@ -263,8 +322,26 @@ class TennisAiCoachService {
         )
     }
 
+    private fun isStreamOrDecodeFailure(t: Throwable): Boolean {
+        return generateSequence(t) { it.cause }.any { cause ->
+            if (cause is SerializationException || cause is ResponseStoppedException || cause is org.json.JSONException) {
+                return@any true
+            }
+            val name = cause::class.java.simpleName.lowercase()
+            val msg = cause.message.orEmpty().lowercase()
+            "serialization" in name ||
+                "jsondecoding" in name ||
+                "expected end of" in msg ||
+                "json input:" in msg ||
+                "had 'eof'" in msg ||
+                "end of input" in msg ||
+                "unexpected end" in msg ||
+                "connection reset" in msg
+        }
+    }
+
     private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+        if (e is RequestTimeoutException || e is QuotaExceededException || isStreamOrDecodeFailure(e)) {
             return true
         }
         if (e is ServerException) {
@@ -304,42 +381,49 @@ class TennisAiCoachService {
             phases.finishMs / 1000.0
         )
 
+        val hasComparisonPairs = referenceAnchor != null && referenceAnchor.comparisonPairs.isNotEmpty()
+        // Keep total image count compact (~13 images max) while ALWAYS preserving BOTH Early & Peak Trophy frames
+        // (indices 1 & 2, so straight-arm flagpole lifts are never hidden), dense pre-contact racket-drop frames
+        // (indices 3, 4, 5 cover -320ms, -220ms, -130ms before contact), and full cross-body finish (index 10).
+        val selectedKeyFrames = if (hasComparisonPairs && preparedVideo.keyFrames.size > 9) {
+            val frames = preparedVideo.keyFrames
+            val targetIndices = listOf(0, 1, 2, 3, 4, 5, 7, 10, frames.lastIndex).distinct().filter { it in frames.indices }
+            targetIndices.map { frames[it] }
+        } else {
+            preparedVideo.keyFrames
+        }
+
         val hasTrimmedVideo = preparedVideo.trimmedVideoClipBytes != null &&
             preparedVideo.trimmedVideoClipBytes.isNotEmpty()
         val videoSpanNote = if (hasTrimmedVideo && preparedVideo.trimmedClipStartSec != null && preparedVideo.trimmedClipEndSec != null) {
             String.format(
                 Locale.US,
-                "Attached active-swing video clip covers %.2fs to %.2fs of the original video (use the original video timestamps shown on Frames #1–#%d when filling phaseTimestampsSeconds).",
+                "Attached active-swing video clip covers %.2fs to %.2fs of the original video (use the original video timestamps shown on the frame badges when filling phaseTimestampsSeconds).",
                 preparedVideo.trimmedClipStartSec,
-                preparedVideo.trimmedClipEndSec,
-                preparedVideo.keyFrames.size
+                preparedVideo.trimmedClipEndSec
             )
         } else {
             null
         }
 
-        val anchorText = referenceAnchor?.let { anchor ->
+        // BLIND side-by-side prompt: deliberately omits baseline scores/checkpoints to eliminate LLM anchoring bias!
+        val comparisonIntroText = if (hasComparisonPairs) {
             buildString {
-                appendLine("PINNED BASELINE ANCHOR FOR THIS PLAYER (${anchor.strokeType}) — USE AS YOUR VISUAL RULER:")
-                appendLine(
-                    "- Baseline Scores: Overall ${anchor.overallScore}/100 | " +
-                        "Stance ${anchor.stanceScore}, Coil ${anchor.unitTurnScore}, Lag ${anchor.swingPathScore}, " +
-                        "Contact ${anchor.contactScore}, Finish ${anchor.followThroughScore}"
-                )
-                if (anchor.checkpoints.isNotEmpty()) {
-                    val cpSummary = anchor.checkpoints.joinToString("; ") { "${it.id}=${it.ratingLabel}" }
-                    appendLine("- Baseline Checkpoints: $cpSummary")
-                }
-                appendLine("- Below is the Baseline's 5-phase visual strip (READY | COIL | LAG | CONTACT | FINISH). Compare the NEW swing directly against these 5 phases!")
+                appendLine("BLIND SIDE-BY-SIDE VISUAL COMPARISON (LEFT = BASELINE, RIGHT = NEW SWING):")
+                appendLine("- Below are ${referenceAnchor!!.comparisonPairs.size} high-resolution side-by-side comparison cards for the same player.")
+                appendLine("- Do NOT assume LEFT and RIGHT are similar! Inspect elbow bend in COIL, racket depth in LAG, extension in CONTACT, and lean/wrap in FINISH.")
+                appendLine("- Fill baselineComparison honestly based ONLY on the visual body-geometry differences you see between LEFT and RIGHT.")
             }
+        } else {
+            null
         }
 
         val headerText = buildString {
             if (hasTrimmedVideo) {
-                appendLine("Analyze the NEW swing using the attached active-swing MP4 clip AND the ${preparedVideo.keyFrames.size} full-body freeze-frames covering active swing window $windowSummary:")
+                appendLine("Analyze the NEW swing using the attached active-swing MP4 clip AND these ${selectedKeyFrames.size} chronological full-body freeze-frames covering active swing window $windowSummary:")
                 videoSpanNote?.let { appendLine("- $it") }
             } else {
-                appendLine("Analyze the NEW swing using these ${preparedVideo.keyFrames.size} individual full-body freeze-frames covering active swing window $windowSummary:")
+                appendLine("Analyze the NEW swing using these ${selectedKeyFrames.size} chronological full-body freeze-frames covering active swing window $windowSummary:")
             }
             appendLine("- Requested stroke: $requestedStroke")
             appendLine("- Dominant hand: $handedness")
@@ -357,17 +441,20 @@ class TennisAiCoachService {
             if (existingActiveDrillTitles.isNotEmpty()) {
                 appendLine("- Currently active drills in player's plan (do NOT duplicate or closely rephrase): ${existingActiveDrillTitles.joinToString("; ")}")
             }
-            appendLine("Score all 10 checkpoints objectively and consistently. Return exact phaseTimestampsSeconds, all 10 checkpoints, anchorComparisonNote, 2–3 concrete strengths, 2–3 priority fixes, and 3 clearly distinct personalized drills.")
+            appendLine("Evaluate every phase objectively. Return exact phaseTimestampsSeconds, baselineComparison (when comparison cards are shown), all 10 checkpoints, anchorComparisonNote, 2–3 concrete strengths, 2–3 priority fixes, and 3 clearly distinct personalized drills.")
         }
 
         val framesOnlyContent = content {
-            if (referenceAnchor != null && anchorText != null) {
-                text(anchorText)
-                inlineData(referenceAnchor.stripJpegBytes, "image/jpeg")
-                text("--- NOW INSPECT THE NEW SWING BELOW ---")
+            if (hasComparisonPairs && comparisonIntroText != null) {
+                text(comparisonIntroText)
+                referenceAnchor!!.comparisonPairs.forEach { pair ->
+                    text("SIDE-BY-SIDE ${pair.phaseTitle} (LEFT = BASELINE | RIGHT = NEW SWING):")
+                    inlineData(pair.jpegBytes, "image/jpeg")
+                }
+                text("--- CHRONOLOGICAL FREEZE-FRAMES OF THE NEW SWING ---")
             }
             text(headerText)
-            preparedVideo.keyFrames.forEach { frame ->
+            selectedKeyFrames.forEach { frame ->
                 text(String.format(Locale.US, "Frame #%d (%.2fs):", frame.index, frame.timeSec))
                 inlineData(frame.jpegBytes, "image/jpeg")
             }
@@ -377,16 +464,19 @@ class TennisAiCoachService {
         val primaryContent = if (hasTrimmedVideo) {
             val clipBytes = preparedVideo.trimmedVideoClipBytes!!
             content {
-                if (referenceAnchor != null && anchorText != null) {
-                    text(anchorText)
-                    inlineData(referenceAnchor.stripJpegBytes, "image/jpeg")
-                    text("--- NOW INSPECT THE NEW SWING BELOW ---")
+                if (hasComparisonPairs && comparisonIntroText != null) {
+                    text(comparisonIntroText)
+                    referenceAnchor!!.comparisonPairs.forEach { pair ->
+                        text("SIDE-BY-SIDE ${pair.phaseTitle} (LEFT = BASELINE | RIGHT = NEW SWING):")
+                        inlineData(pair.jpegBytes, "image/jpeg")
+                    }
+                    text("--- FULL MOTION & FRAMES OF THE NEW SWING ---")
                 }
                 text(headerText)
                 text("Active-swing MP4 clip of the NEW swing:")
                 inlineData(clipBytes, "video/mp4")
-                text("High-resolution freeze-frames of the NEW swing with exact original video timestamps:")
-                preparedVideo.keyFrames.forEach { frame ->
+                text("Chronological freeze-frames of the NEW swing with exact original video timestamps:")
+                selectedKeyFrames.forEach { frame ->
                     text(String.format(Locale.US, "Frame #%d (%.2fs):", frame.index, frame.timeSec))
                     inlineData(frame.jpegBytes, "image/jpeg")
                 }
@@ -396,29 +486,30 @@ class TennisAiCoachService {
             framesOnlyContent
         }
 
-        val totalFramesKb = preparedVideo.keyFrames.sumOf { it.jpegBytes.size } / 1024
+        val totalFramesKb = selectedKeyFrames.sumOf { it.jpegBytes.size } / 1024
         val clipKb = (preparedVideo.trimmedVideoClipBytes?.size ?: 0) / 1024
-        val anchorKb = (referenceAnchor?.stripJpegBytes?.size ?: 0) / 1024
+        val pairsKb = (referenceAnchor?.comparisonPairs?.sumOf { it.jpegBytes.size } ?: 0) / 1024
         Log.d(
             TAG,
-            "Starting 2-pass deterministic consensus analysis (${preparedVideo.keyFrames.size} frames=$totalFramesKb KB, " +
-                "trimmed MP4=$clipKb KB, anchorStrip=$anchorKb KB, window=$windowSummary)"
+            "Starting deterministic swing analysis (${selectedKeyFrames.size} frames=$totalFramesKb KB, " +
+                "trimmed MP4=$clipKb KB, comparisonPairs=${referenceAnchor?.comparisonPairs?.size ?: 0} ($pairsKb KB), window=$windowSummary)"
         )
 
         val isServeHint = phases.detectedServeLike || requestedStroke.contains("serve", ignoreCase = true)
 
         return try {
-            val passes = withContext(Dispatchers.IO) {
-                runConsensusPasses(
+            val pass = withContext(Dispatchers.IO) {
+                executeAnalysisWithFailover(
                     primaryContent = primaryContent,
                     framesOnlyContent = framesOnlyContent,
                     hasInlineVideo = hasTrimmedVideo
                 )
             }
             buildConsensusReport(
-                passes = passes,
+                passes = listOf(pass),
                 isServeHint = isServeHint,
-                hasReferenceAnchor = referenceAnchor != null
+                referenceAnchor = referenceAnchor,
+                hasVerifiedFlagpoleTrophy = phases.telemetry?.hasVerifiedFlagpoleTrophy == true
             )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Swing analysis timed out", e)
@@ -433,65 +524,118 @@ class TennisAiCoachService {
     }
 
     /**
-     * Runs 2 parallel deterministic passes on gemini-4-hydrogen (ThinkingLevel.MEDIUM, temperature=0.0):
-     * - Pass 1: Continuous MP4 video + 14 freeze-frames (+ Baseline strip when pinned)
-     * - Pass 2: Crisp 14 freeze-frames only (+ Baseline strip when pinned) for cross-modal consensus
-     * Gracefully degrades to 1 pass if either fails/times out, and falls back to flash-lite only if both fail transiently.
+     * Executes deterministic inference on gemini-4-hydrogen (ThinkingLevel.LOW, temperature=0.0) without
+     * firing redundant concurrent uploads that congest mobile uplinks:
+     * 1. If a compact MP4 clip is attached, try MP4 + key frames (26s budget). If upload/video times out
+     *    or hits a payload issue, immediately retry gemini-4-hydrogen with lightweight key frames only (25s).
+     * 2. On transient overload, quota, or timeout on primary, fail over to gemini-3.5-flash-lite (35s).
      */
-    private suspend fun runConsensusPasses(
+    private suspend fun executeAnalysisWithFailover(
         primaryContent: Content,
         framesOnlyContent: Content,
         hasInlineVideo: Boolean
-    ): List<ParsedCoachPass> = coroutineScope {
-        val pass1Deferred = async {
-            runCatching {
-                val json = withTimeout(PRIMARY_TIMEOUT_MS) {
+    ): ParsedCoachPass {
+        var lastError: Exception? = null
+        var sawStreamDecodeError = false
+
+        if (hasInlineVideo) {
+            try {
+                val json = withTimeout(PRIMARY_VIDEO_TIMEOUT_MS) {
                     streamModelResponse(primaryModel, primaryContent)
                 }
-                parseSinglePass(json)
+                return parseSinglePass(json)
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                Log.w(TAG, "Primary MP4+frames call timed out after ${PRIMARY_VIDEO_TIMEOUT_MS}ms; retrying lightweight frames-only")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message.orEmpty().lowercase()
+                val isVideoPayloadIssue = ("413" in msg || "payload" in msg || "video" in msg || "unsupported" in msg) &&
+                    "app check" !in msg &&
+                    "403" !in msg
+                val isDecodeErr = isStreamOrDecodeFailure(e)
+                if (isDecodeErr) sawStreamDecodeError = true
+                if (!isTransientAiFailure(e) && !isVideoPayloadIssue) {
+                    throw e
+                }
+                lastError = e
+                Log.w(TAG, "Primary MP4+frames call failed (${buildCauseChain(e)}); continuing with fallback", e)
+                if (!isVideoPayloadIssue && !isDecodeErr) {
+                    // Transient model/quota error on primary: skip retrying primary and go straight to flash-lite fallback
+                    currentCoroutineContext().ensureActive()
+                    val fallbackJson = withTimeout(FALLBACK_TIMEOUT_MS) {
+                        streamModelResponse(fastFallbackModel, framesOnlyContent)
+                    }
+                    return parseSinglePass(fallbackJson)
+                }
             }
         }
-        val pass2Deferred = async {
-            runCatching {
-                val json = withTimeout(PRIMARY_TIMEOUT_MS) {
+
+        // Try lightweight frames-only (~350-450 KB) on primary gemini-4-hydrogen (ThinkingLevel.LOW).
+        // If streaming previously hit an SSE chunk-cut/SerializationException, use unary generateContent() directly
+        // so the full response arrives in one clean HTTP JSON body without SSE chunk framing issues.
+        try {
+            currentCoroutineContext().ensureActive()
+            val json = withTimeout(PRIMARY_FRAMES_TIMEOUT_MS) {
+                if (sawStreamDecodeError) {
+                    generateUnaryResponse(primaryModel, framesOnlyContent)
+                } else {
                     streamModelResponse(primaryModel, framesOnlyContent)
                 }
-                parseSinglePass(json)
             }
-        }
-
-        val r1 = pass1Deferred.await()
-        val r2 = pass2Deferred.await()
-
-        // Propagate coroutine cancellation immediately
-        r1.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-        r2.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-
-        val successes = listOfNotNull(r1.getOrNull(), r2.getOrNull())
-        if (successes.isNotEmpty()) {
-            Log.d(TAG, "Consensus completed with ${successes.size}/2 primary passes")
-            return@coroutineScope successes
-        }
-
-        // Both primary passes failed — check whether fallback is appropriate
-        val firstErr = (r1.exceptionOrNull() ?: r2.exceptionOrNull()) as? Exception
-            ?: IllegalStateException("Swing analysis failed.")
-        val msg = firstErr.message.orEmpty().lowercase()
-        val isVideoPayloadIssue = hasInlineVideo &&
-            ("413" in msg || "payload" in msg || "video" in msg || "unsupported" in msg) &&
-            "app check" !in msg &&
-            "403" !in msg
-
-        if (firstErr !is TimeoutCancellationException && !isTransientAiFailure(firstErr) && !isVideoPayloadIssue) {
-            throw firstErr
+            return parseSinglePass(json)
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            lastError = e
+            Log.w(TAG, "Primary frames-only call timed out after ${PRIMARY_FRAMES_TIMEOUT_MS}ms; failing over to gemini-3.5-flash-lite", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val isDecodeErr = isStreamOrDecodeFailure(e)
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            lastError = e
+            if (isDecodeErr && !sawStreamDecodeError) {
+                // Retry primary once via unary generateContent() to bypass SSE stream chunk-splitting
+                sawStreamDecodeError = true
+                Log.w(TAG, "Primary stream hit SSE/JSON decode error (${buildCauseChain(e)}); retrying primary via unary generateContent")
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val unaryJson = withTimeout(PRIMARY_FRAMES_TIMEOUT_MS) {
+                        generateUnaryResponse(primaryModel, framesOnlyContent)
+                    }
+                    return parseSinglePass(unaryJson)
+                } catch (retryErr: CancellationException) {
+                    if (retryErr is TimeoutCancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        lastError = retryErr
+                        Log.w(TAG, "Primary unary retry timed out; failing over to gemini-3.5-flash-lite", retryErr)
+                    } else {
+                        throw retryErr
+                    }
+                } catch (retryErr: Exception) {
+                    if (!isTransientAiFailure(retryErr)) throw retryErr
+                    lastError = retryErr
+                    Log.w(TAG, "Primary unary retry failed (${buildCauseChain(retryErr)}); failing over to gemini-3.5-flash-lite", retryErr)
+                }
+            } else {
+                Log.w(TAG, "Primary frames-only call hit transient failure (${buildCauseChain(e)}); failing over to gemini-3.5-flash-lite", e)
+            }
         }
 
         currentCoroutineContext().ensureActive()
-        Log.w(TAG, "Both primary passes failed (${buildCauseChain(firstErr)}); falling back to gemini-3.5-flash-lite", firstErr)
+        Log.d(TAG, "Running fast fallback gemini-3.5-flash-lite after: ${lastError?.let { buildCauseChain(it) } ?: "timeout"}")
         val fallbackJson = withTimeout(FALLBACK_TIMEOUT_MS) {
-            streamModelResponse(fastFallbackModel, framesOnlyContent)
+            if (sawStreamDecodeError) {
+                generateUnaryResponse(fastFallbackModel, framesOnlyContent)
+            } else {
+                streamModelResponse(fastFallbackModel, framesOnlyContent)
+            }
         }
-        listOf(parseSinglePass(fallbackJson))
+        return parseSinglePass(fallbackJson)
     }
 
     private suspend fun streamModelResponse(
@@ -512,6 +656,17 @@ class TennisAiCoachService {
         return text
     }
 
+    private suspend fun generateUnaryResponse(
+        model: GenerativeModel,
+        requestContent: Content
+    ): String {
+        val text = model.generateContent(requestContent).text.orEmpty().trim()
+        if (text.isBlank()) {
+            throw IllegalStateException("AI coach returned an empty response. Please try again.")
+        }
+        return text
+    }
+
     private fun buildCauseChain(t: Throwable): String {
         return generateSequence(t) { it.cause }
             .map { "${it::class.java.simpleName}: ${it.message ?: "(no message)"}" }
@@ -519,6 +674,9 @@ class TennisAiCoachService {
     }
 
     private fun extractActionableMessage(t: Throwable): String {
+        if (isStreamOrDecodeFailure(t)) {
+            return "The AI response was cut short over the network. Please tap Re-analyze to try again."
+        }
         val chain = generateSequence(t) { it.cause }.toList()
         val meaningful = chain.lastOrNull {
             val msg = it.message
@@ -650,11 +808,32 @@ class TennisAiCoachService {
             emptyList()
         }
 
+        val compObj = root.optJSONObject("baselineComparison")
+        val baselineDeltas = if (compObj != null &&
+            (compObj.has("coilDelta") || compObj.has("lagDelta") || compObj.has("finishDelta"))
+        ) {
+            val diffSummary = compObj.optString("visualDiffSummary", "").trim()
+            BaselinePhaseDeltas(
+                stanceDelta = parseComparisonDelta(compObj.optString("stanceDelta")),
+                coilDelta = parseComparisonDelta(compObj.optString("coilDelta")),
+                lagDelta = parseComparisonDelta(compObj.optString("lagDelta")),
+                contactDelta = parseComparisonDelta(compObj.optString("contactDelta")),
+                finishDelta = parseComparisonDelta(compObj.optString("finishDelta")),
+                coilDiff = compObj.optString("coilDiff", "").trim().ifBlank { diffSummary },
+                lagDiff = compObj.optString("lagDiff", "").trim(),
+                contactDiff = compObj.optString("contactDiff", "").trim(),
+                finishDiff = compObj.optString("finishDiff", "").trim()
+            )
+        } else {
+            null
+        }
+
         return ParsedCoachPass(
             isValidSwing = isValidSwing,
             detectedStroke = root.optString("detectedStroke", "Tennis Swing"),
             summary = root.optString("summary", ""),
             anchorComparisonNote = root.optString("anchorComparisonNote", "").trim(),
+            baselineDeltas = baselineDeltas,
             rawStance = parseSubMetric("stanceAndBalance", PILLAR_STANCE),
             rawUnitTurn = parseSubMetric("unitTurnAndCoil", PILLAR_COIL),
             rawSwingPath = parseSubMetric("swingPathAndLag", PILLAR_LAG),
@@ -704,6 +883,15 @@ class TennisAiCoachService {
             else -> 1
         }
 
+        fun parseComparisonDelta(raw: String?): Int = when (raw?.trim()?.lowercase()?.replace("_", "")?.replace(" ", "")) {
+            "muchbetter" -> 2
+            "better" -> 1
+            "similar", "same" -> 0
+            "worse" -> -1
+            "muchworse" -> -2
+            else -> 0
+        }
+
         /**
          * Smooth, cliff-free pillar scoring derived directly from its 2 checkpoints' consensus rating sum (0.0..6.0).
          * On the 4-tier anti-inflation scale (0=NeedsWork, 1=Developing, 2=Solid, 3=Strong):
@@ -729,25 +917,65 @@ class TennisAiCoachService {
         }
 
         /**
-         * Merges 1 or more deterministic AI passes into a single consensus AiSwingReport:
-         * - Averages each checkpoint's rating across passes to eliminate single-run flip-flop jitter
-         * - Derives every pillar score smoothly from its consensus checkpoints + averaged model score
-         * - Preserves the primary (video+frames) pass's narrative, phase timestamps, improvements, and drills
+         * Smoothly calibrates a standalone pillar score against the pinned Baseline's saved pillar score using
+         * the blind side-by-side visual delta (-2..+2), guaranteeing directional consistency WITHOUT harsh
+         * ceiling cliffs when a borderline Similar vs Better call occurs.
+         */
+        fun calibratePillarAgainstBaseline(
+            standaloneScore: Int,
+            baselineScore: Int,
+            delta: Int,
+            isValidSwing: Boolean
+        ): Int {
+            if (!isValidSwing) return standaloneScore.coerceIn(0, 38)
+            val clampedDelta = delta.coerceIn(-2, 2)
+            val anchoredTarget = when (clampedDelta) {
+                2 -> (baselineScore + 16).coerceIn(48, 95)
+                1 -> (baselineScore + 8).coerceIn(44, 93)
+                0 -> baselineScore.coerceIn(38, 94)
+                -1 -> (baselineScore - 8).coerceIn(36, 90)
+                else -> (baselineScore - 16).coerceIn(36, 86)
+            }
+            val anchorWeight = if (clampedDelta == 2 || clampedDelta == -2) 0.50 else 0.45
+            val blended = (anchoredTarget * anchorWeight + standaloneScore * (1.0 - anchorWeight)).roundToInt()
+            return when (clampedDelta) {
+                2 -> blended.coerceIn((baselineScore + 10).coerceAtMost(95), 96)
+                1 -> blended.coerceIn((baselineScore + 4).coerceAtMost(93), 95)
+                0 -> blended.coerceIn(36, 96)
+                -1 -> blended.coerceIn(36, (baselineScore - 4).coerceAtLeast(36))
+                else -> blended.coerceIn(36, (baselineScore - 10).coerceAtLeast(36))
+            }
+        }
+
+        /**
+         * Merges 1 or more deterministic AI passes into a single calibrated AiSwingReport:
+         * - Averages each checkpoint's rating across passes
+         * - Derives every pillar score smoothly from its checkpoints + model score
+         * - When a Baseline Anchor + blind side-by-side deltas are present, calibrates every pillar cleanly
+         *   relative to the Baseline so visual improvements always register clearly without anchoring bias
          */
         internal fun buildConsensusReport(
             passes: List<ParsedCoachPass>,
             isServeHint: Boolean,
-            hasReferenceAnchor: Boolean
+            referenceAnchor: ReferenceAnchorContext? = null,
+            hasVerifiedFlagpoleTrophy: Boolean = false
         ): AiSwingReport {
             val primary = passes.first()
             val isValidSwing = passes.any { it.isValidSwing }
             val isServe = isServeHint || primary.detectedStroke.contains("serve", ignoreCase = true)
+            val deltas = primary.baselineDeltas ?: passes.firstNotNullOfOrNull { it.baselineDeltas }
+            val enforceFlagpoleCap = isServe && isValidSwing && hasVerifiedFlagpoleTrophy
 
             // Compute continuous consensus rating (0.0..3.0) for each of the 10 checkpoints
             val avgRatingsById = CHECKPOINT_SPECS.associate { spec ->
                 val ratings = passes.mapNotNull { p -> p.checkpoints.firstOrNull { it.id == spec.id }?.rating }
-                val avg = if (ratings.isNotEmpty()) ratings.average() else if (isValidSwing) 1.0 else 0.0
-                spec.id to avg
+                val rawAvg = if (ratings.isNotEmpty()) ratings.average() else if (isValidSwing) 1.0 else 0.0
+                val cappedAvg = if (enforceFlagpoleCap && spec.id == "coil_shape") {
+                    rawAvg.coerceAtMost(1.0)
+                } else {
+                    rawAvg
+                }
+                spec.id to cappedAvg
             }
 
             val consensusCheckpoints = CHECKPOINT_SPECS.map { spec ->
@@ -766,31 +994,74 @@ class TennisAiCoachService {
             fun pillarConsensusScore(
                 cpId1: String,
                 cpId2: String,
+                baselinePillarScore: Int?,
+                delta: Int?,
                 selector: (ParsedCoachPass) -> SubMetric
             ): Int {
                 val cpSum = (avgRatingsById[cpId1] ?: 1.0) + (avgRatingsById[cpId2] ?: 1.0)
                 val avgRaw = passes.map { selector(it).score.toDouble() }.average()
-                return scorePillarFromCheckpoints(
+                val standalone = scorePillarFromCheckpoints(
                     checkpointSum = cpSum,
                     rawModelScore = avgRaw,
                     isValidSwing = isValidSwing
                 )
+                return if (baselinePillarScore != null && delta != null) {
+                    calibratePillarAgainstBaseline(
+                        standaloneScore = standalone,
+                        baselineScore = baselinePillarScore,
+                        delta = delta,
+                        isValidSwing = isValidSwing
+                    )
+                } else {
+                    standalone
+                }
+            }
+
+            val effectiveCoilDelta = if (enforceFlagpoleCap) {
+                deltas?.coilDelta?.coerceAtMost(0)
+            } else {
+                deltas?.coilDelta
             }
 
             val stance = primary.rawStance.copy(
-                score = pillarConsensusScore("stance_load", "kinetic_drive") { it.rawStance }
+                score = pillarConsensusScore(
+                    "stance_load",
+                    "kinetic_drive",
+                    referenceAnchor?.stanceScore,
+                    deltas?.stanceDelta
+                ) { it.rawStance }
             )
             val unitTurn = primary.rawUnitTurn.copy(
-                score = pillarConsensusScore("prep_poise", "coil_shape") { it.rawUnitTurn }
+                score = pillarConsensusScore(
+                    "prep_poise",
+                    "coil_shape",
+                    referenceAnchor?.unitTurnScore,
+                    effectiveCoilDelta
+                ) { it.rawUnitTurn }
             )
             val swingPath = primary.rawSwingPath.copy(
-                score = pillarConsensusScore("racket_drop", "whip_path") { it.rawSwingPath }
+                score = pillarConsensusScore(
+                    "racket_drop",
+                    "whip_path",
+                    referenceAnchor?.swingPathScore,
+                    deltas?.lagDelta
+                ) { it.rawSwingPath }
             )
             val contact = primary.rawContact.copy(
-                score = pillarConsensusScore("contact_reach", "contact_balance") { it.rawContact }
+                score = pillarConsensusScore(
+                    "contact_reach",
+                    "contact_balance",
+                    referenceAnchor?.contactScore,
+                    deltas?.contactDelta
+                ) { it.rawContact }
             )
             val followThrough = primary.rawFollowThrough.copy(
-                score = pillarConsensusScore("finish_wrap", "landing_recovery") { it.rawFollowThrough }
+                score = pillarConsensusScore(
+                    "finish_wrap",
+                    "landing_recovery",
+                    referenceAnchor?.followThroughScore,
+                    deltas?.finishDelta
+                ) { it.rawFollowThrough }
             )
 
             val computedOverall = computeCalibratedOverallScore(
@@ -802,9 +1073,14 @@ class TennisAiCoachService {
                 isServe = isServe
             )
 
-            val anchorNote = if (hasReferenceAnchor) {
+            val anchorNote = if (referenceAnchor != null) {
                 primary.anchorComparisonNote.ifBlank {
-                    passes.firstOrNull { it.anchorComparisonNote.isNotBlank() }?.anchorComparisonNote.orEmpty()
+                    passes.firstOrNull { it.anchorComparisonNote.isNotBlank() }?.anchorComparisonNote
+                        ?: listOfNotNull(
+                            deltas?.coilDiff?.takeIf { it.isNotBlank() },
+                            deltas?.lagDiff?.takeIf { it.isNotBlank() },
+                            deltas?.finishDiff?.takeIf { it.isNotBlank() }
+                        ).take(2).joinToString(" ")
                 }
             } else {
                 ""

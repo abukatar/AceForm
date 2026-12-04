@@ -89,13 +89,14 @@ class SwingRepository(
 
     /**
      * Finds the active Baseline Anchor matching [strokeHint] (excluding [excludeAnalysisId] so a session
-     * is never compared against itself) and renders its 5-phase visual strip.
+     * is never compared against itself) and renders 4 crisp side-by-side comparison pairs (Baseline vs New Swing).
      */
     private suspend fun resolveReferenceAnchorContext(
+        preparedVideo: PreparedSwingVideo,
         strokeHint: String,
-        detectedServeLike: Boolean,
         excludeAnalysisId: Long? = null
     ): ReferenceAnchorContext? {
+        val detectedServeLike = preparedVideo.detectedPhases.detectedServeLike
         val targetFamily = when {
             strokeHint.equals("Auto-Detect", ignoreCase = true) && detectedServeLike -> "Serve"
             else -> normalizeStrokeFamily(strokeHint)
@@ -108,10 +109,13 @@ class SwingRepository(
                 (targetFamily == "General" || anchor.strokeFamily == targetFamily)
         } ?: return null
 
-        val stripBytes = videoProcessor.buildReferenceAnchorStrip(
-            videoPath = matchingAnchor.videoPath,
-            phaseTimestampsMs = matchingAnchor.phaseTimestampsMs
-        ) ?: return null
+        val comparisonPairs = videoProcessor.buildPhaseComparisonPairs(
+            anchorVideoPath = matchingAnchor.videoPath,
+            anchorPhaseTimestampsMs = matchingAnchor.phaseTimestampsMs,
+            newPhaseFrames = preparedVideo.phasePreviewFrames,
+            newPhaseTimestampsMs = preparedVideo.phaseTimestampsMs
+        )
+        if (comparisonPairs.isEmpty()) return null
 
         return ReferenceAnchorContext(
             strokeType = matchingAnchor.strokeType,
@@ -122,7 +126,7 @@ class SwingRepository(
             contactScore = matchingAnchor.contactScore,
             followThroughScore = matchingAnchor.followThroughScore,
             checkpoints = matchingAnchor.checkpoints,
-            stripJpegBytes = stripBytes
+            comparisonPairs = comparisonPairs
         )
     }
 
@@ -138,8 +142,8 @@ class SwingRepository(
             .take(12)
             .map { it.title }
         val referenceAnchor = resolveReferenceAnchorContext(
+            preparedVideo = preparedVideo,
             strokeHint = requestedStroke,
-            detectedServeLike = preparedVideo.detectedPhases.detectedServeLike,
             excludeAnalysisId = null
         )
         val report = aiCoachService.analyzeSwing(
@@ -221,8 +225,8 @@ class SwingRepository(
             .map { it.title }
 
         val referenceAnchor = resolveReferenceAnchorContext(
+            preparedVideo = preparedVideo,
             strokeHint = analysis.strokeType,
-            detectedServeLike = preparedVideo.detectedPhases.detectedServeLike,
             excludeAnalysisId = analysis.id
         )
 

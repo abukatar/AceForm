@@ -99,6 +99,7 @@ data class SwingBiomechanicsTelemetry(
     val coilToLagMs: Long = 0L,
     val trophyDomElbowAngleDeg: Int? = null,
     val trophyMaxRaisedElbowDeg: Int? = null,
+    val hasVerifiedFlagpoleTrophy: Boolean = false,
     val maxTossArmHeightTorso: Float?,
     val racketDropWhipGainTorso: Float?,
     val contactHeightTorso: Float?,
@@ -113,6 +114,9 @@ data class SwingBiomechanicsTelemetry(
         appendLine("- Estimated camera angle: $cameraViewHint (remember 2D front view foreshortens knee bend & forward arm reach, while 2D side view exaggerates knee silhouette — judge true 3D athleticism equally across all camera angles)")
         if (isServeLike) {
             appendLine("- Detected serve timing: ~${trophyHoldDurationMs}ms raised-arm Trophy window, ${coilToLagMs}ms from Trophy to Lag, ${lagToContactMs}ms from Lag to Contact")
+            if (hasVerifiedFlagpoleTrophy) {
+                appendLine("- Pose check: hitting arm extended nearly straight overhead (flagpole lift) during Trophy—verify elbow bend visually across BOTH Early Trophy and Peak Trophy frames before rating Trophy shape")
+            }
         } else {
             appendLine("- Detected swing timing: ${coilToLagMs}ms from Coil to Lag, ${lagToContactMs}ms from Lag to Contact")
         }
@@ -336,14 +340,14 @@ object SwingPhaseDetector {
         val finishMs: Long
 
         if (isServeLike) {
-            // 1. Lag / Racket Drop: 80ms..380ms BEFORE contact where hitting elbow is raised & tightly folded behind head/back
-            //    while the racket head drops down (true back-scratch slot).
+            // 1. Lag / Racket Drop: 95ms..390ms BEFORE contact where hitting elbow is raised & tightly folded behind head/back
+            //    while the racket head drops down (captures faster confident drops at ~100-140ms without collapsing onto Contact).
             val tightLagCandidates = visible.filter {
-                it.timeMs in (contactMs - 380L)..(contactMs - 80L) &&
+                it.timeMs in (contactMs - 390L)..(contactMs - 95L) &&
                     (!hasFullBodyClip || it.lowerBodyVisible)
             }
             val lagCandidates = tightLagCandidates.ifEmpty {
-                visible.filter { it.timeMs in (contactMs - 440L)..(contactMs - 65L) }
+                visible.filter { it.timeMs in (contactMs - 460L)..(contactMs - 85L) }
             }
             lagMs = lagCandidates
                 .minByOrNull { s ->
@@ -363,14 +367,16 @@ object SwingPhaseDetector {
                 ?.timeMs
                 ?: (contactMs - 220L).coerceAtLeast(0L)
 
-            // 2. Coil / Trophy Pose: 160ms..1150ms BEFORE lag where tossing arm is raised high AND knees are loaded
-            // (wide window handles patient, high-toss Trophy holds!)
-            val coilCandidates = visible.filter { it.timeMs in (lagMs - 1150L)..(lagMs - 150L) }
+            // 2. Coil / Trophy Pose: 200ms..1150ms BEFORE lag where tossing arm is raised high AND knees are loaded.
+            // Keeps coilMs inside the true Trophy hold (not the late pre-drop elbow fold right before Lag), and
+            // does NOT penalize a straight-up overhead flagpole arm so straight-arm Trophy faults are never hidden!
+            val coilCandidates = visible.filter { it.timeMs in (lagMs - 1150L)..(lagMs - 200L) }
+                .ifEmpty { visible.filter { it.timeMs in (lagMs - 1150L)..(lagMs - 150L) } }
             coilMs = coilCandidates
                 .maxByOrNull { s ->
                     val tossLift = s.nonDomWristAboveShoulder.coerceAtLeast(-0.5f)
-                    val racketPrep = if (s.domWristAboveShoulder in 0.0f..1.15f) 0.65f else 0f
-                    // Slight preference for the deeper peak of the Trophy hold (closer to the start of the drop)
+                    val racketPrep = if (s.domWristAboveShoulder >= 0.0f) 0.65f else 0f
+                    // Slight preference for the core Trophy hold (~450ms before Lag)
                     val timingBonus = 0.25f * (1f - abs(s.timeMs - (lagMs - 450L)) / 800f).coerceIn(0f, 1f)
                     tossLift * 2.4f + s.kneeBendRatio * 1.7f + racketPrep + timingBonus
                 }
@@ -581,6 +587,16 @@ object SwingPhaseDetector {
             .mapNotNull { it.domElbowAngleDeg }
             .maxOrNull()
             ?.roundToInt()
+        // Geometrically 3D-safe flagpole detection: true ONLY when a core Trophy frame (tossing arm raised)
+        // shows the hitting arm extended nearly straight overhead (wrist far above shoulder, elbow elevated
+        // above shoulder, and straight elbow angle >= 152°). Perspective foreshortening cannot fake all three.
+        val hasVerifiedFlagpoleTrophy = phases.detectedServeLike && coreTrophySamples.any {
+            it.nonDomWristVisible &&
+                it.nonDomWristAboveShoulder >= 0.25f &&
+                it.domWristAboveShoulder >= 0.85f &&
+                (!it.domElbowVisible || it.domElbowAboveShoulder >= 0.20f) &&
+                (it.domElbowAngleDeg ?: 0f) >= 152f
+        }
 
         return SwingBiomechanicsTelemetry(
             isServeLike = phases.detectedServeLike,
@@ -594,6 +610,7 @@ object SwingPhaseDetector {
             coilToLagMs = coilToLagMs,
             trophyDomElbowAngleDeg = trophyDomElbowDeg,
             trophyMaxRaisedElbowDeg = trophyMaxRaisedElbowDeg,
+            hasVerifiedFlagpoleTrophy = hasVerifiedFlagpoleTrophy,
             maxTossArmHeightTorso = maxTossHeight,
             racketDropWhipGainTorso = racketDropWhip,
             contactHeightTorso = contactHeight,
@@ -645,12 +662,24 @@ object SwingPhaseDetector {
     ): List<Long> {
         if (aiTimestampsSeconds.size != 5) return fallback.phaseTimestampsMs
         val safeDuration = durationMs.coerceAtLeast(1000L)
-        val candidateMs = aiTimestampsSeconds.map { (it * 1000.0).roundToLong() }
+        val candidateMs = aiTimestampsSeconds.map { (it * 1000.0).roundToLong() }.toMutableList()
         val inBounds = candidateMs.all { it in 0L..safeDuration }
         val strictlyIncreasing = (0 until 4).all { candidateMs[it + 1] - candidateMs[it] >= 40L }
         val reasonableSpan = (candidateMs.last() - candidateMs.first()) in 350L..6000L
         if (!inBounds || !strictlyIncreasing || !reasonableSpan) {
             return fallback.phaseTimestampsMs
+        }
+        // On serves, true behind-the-back Racket Drop / Lag always precedes Contact by >= 100ms
+        // (fast confident serves peak ~110-150ms before contact; anything <100ms collapses onto Contact).
+        if (fallback.detectedServeLike && candidateMs[3] - candidateMs[2] < 100L) {
+            val minLag = (candidateMs[1] + 90L).coerceAtMost(candidateMs[3] - 60L)
+            val maxLag = (candidateMs[3] - 120L).coerceAtLeast(minLag)
+            val preferredLag = if (fallback.lagMs in minLag..maxLag) {
+                fallback.lagMs
+            } else {
+                (candidateMs[3] - 200L).coerceIn(minLag, maxLag)
+            }
+            candidateMs[2] = preferredLag
         }
         return candidateMs
     }

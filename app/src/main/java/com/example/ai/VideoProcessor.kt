@@ -29,9 +29,9 @@ import kotlin.math.roundToLong
 
 private const val TAG = "VideoProcessor"
 private const val MAX_STORED_VIDEO_BYTES = 50L * 1024L * 1024L // 50 MB local playback archive limit
-private const val MAX_INLINE_VIDEO_BYTES = 10 * 1024 * 1024 // 10 MB cap (well under Firebase AI Logic 20 MB inline limit)
-private const val KEY_FRAME_MAX_DIM = 540
-private const val KEY_FRAME_JPEG_QUALITY = 76
+private const val MAX_INLINE_VIDEO_BYTES = 3_500_000 // 3.5 MB cap for fast mobile uploads (falls back to key frames if larger)
+private const val KEY_FRAME_MAX_DIM = 480
+private const val KEY_FRAME_JPEG_QUALITY = 72
 
 /**
  * Single crisp, full-height key frame sent individually to Gemini alongside its exact timestamp
@@ -46,6 +46,16 @@ data class AnalysisKeyFrame(
     val timeSec: Double
         get() = timeMs / 1000.0
 }
+
+/**
+ * High-resolution side-by-side visual comparison card (LEFT = Pinned Baseline, RIGHT = New Swing)
+ * for one biomechanical phase so Gemini can inspect exact body-geometry differences pixel-by-pixel.
+ */
+data class PhaseComparisonPair(
+    val phaseKey: String,
+    val phaseTitle: String,
+    val jpegBytes: ByteArray
+)
 
 data class PreparedSwingVideo(
     val persistedFilePath: String?,
@@ -248,10 +258,10 @@ class VideoProcessor(private val context: Context) {
                 ?.toIntOrNull()
                 ?: 0
 
-            // Stage 4: Losslessly trim the active swing window (~4-6s) into a compact MP4 clip so Gemini
-            // can watch real continuous motion, toss flight, tempo, patience, and complete follow-through!
-            val clipStartMs = (detectedPhases.readyMs - 1100L).coerceAtLeast(0L)
-            val clipEndMs = (detectedPhases.finishMs + 1100L).coerceAtMost(durationMs)
+            // Stage 4: Losslessly trim the active swing window (~3-4s) into a compact MP4 clip so Gemini
+            // can watch real continuous motion without stalling mobile uploads
+            val clipStartMs = (detectedPhases.readyMs - 550L).coerceAtLeast(0L)
+            val clipEndMs = (detectedPhases.finishMs + 650L).coerceAtMost(durationMs)
             val trimmedClipBytes = trimActiveSwingVideoClip(
                 localFilePath = localFilePath,
                 fallbackUri = fallbackUri,
@@ -582,9 +592,8 @@ class VideoProcessor(private val context: Context) {
     }
 
     /**
-     * Generates 14 acceleration-weighted (timestampMs, phaseLabel) key frame slots covering the ENTIRE swing
-     * with ~75–90ms density across Racket Drop -> Contact -> Cross-Body Follow-Through so fast peak drop (e.g. back-scratch)
-     * and full cross-body wrap are NEVER jumped over.
+     * Generates 12 (serve) or 10 (groundstroke) acceleration-weighted (timestampMs, phaseLabel) key frame slots
+     * covering the ENTIRE swing cleanly while keeping total image payload fast (~350-450 KB).
      */
     internal fun buildKeyFrameSlots(
         detectedPhases: DetectedSwingPhases,
@@ -599,21 +608,19 @@ class VideoProcessor(private val context: Context) {
         val k = detectedPhases.contactMs.coerceIn(l, durationMs)
         val f = detectedPhases.finishMs.coerceIn(k, durationMs)
 
-        val landingMs = (max(f, k + 650L) + 250L).coerceAtMost(durationMs)
+        val landingMs = (max(f, k + 650L) + 220L).coerceAtMost(durationMs)
 
         val rawSlots = if (detectedPhases.detectedServeLike) {
-            val dropEarlyMs = (k - 330L).coerceIn(c, k)
-            val dropPeakMs = (k - 240L).coerceIn(dropEarlyMs, k)
-            val launchMs = (k - 150L).coerceIn(dropPeakMs, k)
-            val preContactMs = (k - 75L).coerceIn(launchMs, k)
+            val dropEarlyMs = (k - 320L).coerceIn(c, k)
+            val dropPeakMs = (k - 220L).coerceIn(dropEarlyMs, k)
+            val launchMs = (k - 130L).coerceIn(dropPeakMs, k)
+            val preContactMs = (k - 65L).coerceIn(launchMs, k)
             val pronationMs = (k + 90L).coerceIn(k, durationMs)
-            val earlyFinishMs = (k + 220L).coerceIn(pronationMs, durationMs)
-            val midWrapMs = (k + 400L).coerceIn(earlyFinishMs, durationMs)
-            val fullFinishMs = max(f, midWrapMs + 120L).coerceAtMost(durationMs)
+            val earlyFinishMs = (k + 230L).coerceIn(pronationMs, durationMs)
+            val midWrapMs = max(f, k + 420L).coerceAtMost(durationMs)
             listOf(
                 r to "Pre-Toss Ready",
-                lerpMs(r, c, 0.45) to "Early Trophy & Toss Lift",
-                lerpMs(r, c, 0.75) to "Mid Trophy Hold",
+                lerpMs(r, c, 0.55) to "Early Trophy & Toss Lift",
                 c to "Peak Trophy & Knee Load",
                 dropEarlyMs to "Early Racket Drop",
                 dropPeakMs to "Deep Racket Drop / Lag",
@@ -622,8 +629,7 @@ class VideoProcessor(private val context: Context) {
                 k to "Overhead Contact",
                 pronationMs to "Pronation & Release",
                 earlyFinishMs to "Early Follow-Through",
-                midWrapMs to "Cross-Body Wrap",
-                fullFinishMs to "Cross-Body Finish",
+                midWrapMs to "Cross-Body Wrap & Finish",
                 landingMs to "Landing & Recovery"
             )
         } else {
@@ -633,13 +639,11 @@ class VideoProcessor(private val context: Context) {
                 r to "Ready Stance",
                 lerpMs(r, c, 0.50) to "Split Step & Early Turn",
                 c to "Unit Turn / Coil",
-                lerpMs(c, l, 0.55) to "Backswing Set",
                 l to "Racket Lag Slot",
                 lerpMs(l, k, 0.45) to "Hip Uncoil & Pull",
                 preContactMs to "Pre-Contact Acceleration",
                 k to "Ball Contact",
                 postContactMs to "Extension Through Ball",
-                lerpMs(postContactMs, f, 0.50) to "Deceleration Wrap",
                 f to "Follow-Through Finish",
                 landingMs to "Balanced Recovery"
             )
@@ -692,62 +696,113 @@ class VideoProcessor(private val context: Context) {
     }
 
     /**
-     * Renders a crisp, aspect-ratio-preserving 5-panel horizontal JPEG strip (Ready | Coil | Lag | Contact | Finish)
-     * from a pinned Baseline Anchor session so Gemini can visually compare new swings directly against the same fixed ruler.
+     * Renders 4 crisp 720x480 side-by-side JPEG comparison pairs (COIL, LAG, CONTACT, FINISH) with
+     * LEFT = Pinned Baseline and RIGHT = New Swing (each half 356x480 portrait — over 2x sharper than a 5-panel strip)
+     * so Gemini can visually inspect hitting-arm bend, racket drop depth, contact height, and finish lean directly.
      */
-    suspend fun buildReferenceAnchorStrip(
-        videoPath: String?,
-        phaseTimestampsMs: List<Long>
-    ): ByteArray? = withContext(Dispatchers.IO) {
-        val frames = extractPhaseFrames(videoPath, phaseTimestampsMs)
-        if (frames.isEmpty()) return@withContext null
-
-        val panelW = 240
-        val panelH = 360
-        val gap = 6
-        val count = frames.size.coerceAtMost(5)
-        val totalW = count * panelW + (count - 1) * gap
-        val strip = Bitmap.createBitmap(totalW, panelH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(strip)
-        canvas.drawColor(Color.rgb(12, 18, 15))
-
-        val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(215, 10, 25, 18)
+    suspend fun buildPhaseComparisonPairs(
+        anchorVideoPath: String?,
+        anchorPhaseTimestampsMs: List<Long>,
+        newPhaseFrames: List<Bitmap>,
+        newPhaseTimestampsMs: List<Long>
+    ): List<PhaseComparisonPair> = withContext(Dispatchers.IO) {
+        if (anchorVideoPath.isNullOrBlank() || newPhaseFrames.size < 5) return@withContext emptyList()
+        val anchorFrames = extractPhaseFrames(anchorVideoPath, anchorPhaseTimestampsMs)
+        if (anchorFrames.size < 5) {
+            anchorFrames.forEach { runCatching { it.recycle() } }
+            return@withContext emptyList()
         }
-        val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+
+        val panelW = 356
+        val panelH = 480
+        val dividerW = 8
+        val totalW = panelW * 2 + dividerW
+
+        val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(204, 255, 0)
-            textSize = 18f
+        }
+        val leftBadgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(225, 92, 48, 12)
+        }
+        val leftBadgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(255, 214, 153)
+            textSize = 20f
             isFakeBoldText = true
         }
-        val phaseNames = listOf("READY", "COIL", "LAG", "CONTACT", "FINISH")
-
-        try {
-            for (i in 0 until count) {
-                val bmp = frames[i]
-                val left = (i * (panelW + gap)).toFloat()
-                val cellRect = RectF(left, 0f, left + panelW, panelH.toFloat())
-                val dstRect = fitInsideDstRect(bmp.width, bmp.height, cellRect)
-                canvas.drawBitmap(bmp, null, dstRect, null)
-
-                val secSuffix = phaseTimestampsMs.getOrNull(i)?.let {
-                    String.format(Locale.US, " %.1fs", it / 1000.0)
-                }.orEmpty()
-                val label = "${phaseNames.getOrElse(i) { "P${i + 1}" }}$secSuffix"
-                val textW = badgeTextPaint.measureText(label) + 16f
-                val pillRect = RectF(left + 6f, 6f, left + 6f + textW, 34f)
-                canvas.drawRoundRect(pillRect, 7f, 7f, badgeBgPaint)
-                canvas.drawText(label, left + 14f, 26f, badgeTextPaint)
-            }
-            val out = ByteArrayOutputStream()
-            strip.compress(Bitmap.CompressFormat.JPEG, 78, out)
-            out.toByteArray()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to render reference anchor strip", e)
-            null
-        } finally {
-            strip.recycle()
-            frames.forEach { runCatching { it.recycle() } }
+        val rightBadgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(225, 14, 46, 28)
         }
+        val rightBadgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(204, 255, 0)
+            textSize = 20f
+            isFakeBoldText = true
+        }
+
+        val specs = listOf(
+            Triple(1, "coil", "COIL / TROPHY"),
+            Triple(2, "lag", "RACKET DROP / LAG"),
+            Triple(3, "contact", "CONTACT"),
+            Triple(4, "finish", "FINISH")
+        )
+
+        val pairs = mutableListOf<PhaseComparisonPair>()
+        try {
+            for ((idx, key, title) in specs) {
+                val leftBmp = anchorFrames.getOrNull(idx) ?: continue
+                val rightBmp = newPhaseFrames.getOrNull(idx) ?: continue
+                if (leftBmp.isRecycled || rightBmp.isRecycled) continue
+
+                val composite = Bitmap.createBitmap(totalW, panelH, Bitmap.Config.ARGB_8888)
+                try {
+                    val canvas = Canvas(composite)
+                    canvas.drawColor(Color.rgb(12, 18, 15))
+
+                    val leftCell = RectF(0f, 0f, panelW.toFloat(), panelH.toFloat())
+                    val rightStart = (panelW + dividerW).toFloat()
+                    val rightCell = RectF(rightStart, 0f, totalW.toFloat(), panelH.toFloat())
+
+                    canvas.drawBitmap(leftBmp, null, fitInsideDstRect(leftBmp.width, leftBmp.height, leftCell), null)
+                    canvas.drawBitmap(rightBmp, null, fitInsideDstRect(rightBmp.width, rightBmp.height, rightCell), null)
+
+                    // Crisp high-contrast center divider separating LEFT (Baseline) and RIGHT (New Swing)
+                    canvas.drawRect(panelW.toFloat(), 0f, rightStart, panelH.toFloat(), dividerPaint)
+
+                    val anchorSec = anchorPhaseTimestampsMs.getOrNull(idx)?.let {
+                        String.format(Locale.US, " %.1fs", it / 1000.0)
+                    }.orEmpty()
+                    val newSec = newPhaseTimestampsMs.getOrNull(idx)?.let {
+                        String.format(Locale.US, " %.1fs", it / 1000.0)
+                    }.orEmpty()
+
+                    val leftLabel = "LEFT: BASELINE$anchorSec"
+                    val leftW = leftBadgeText.measureText(leftLabel) + 20f
+                    canvas.drawRoundRect(RectF(8f, 8f, 8f + leftW, 40f), 8f, 8f, leftBadgeBg)
+                    canvas.drawText(leftLabel, 18f, 31f, leftBadgeText)
+
+                    val rightLabel = "RIGHT: NEW SWING$newSec"
+                    val rightW = rightBadgeText.measureText(rightLabel) + 20f
+                    canvas.drawRoundRect(RectF(rightStart + 8f, 8f, rightStart + 8f + rightW, 40f), 8f, 8f, rightBadgeBg)
+                    canvas.drawText(rightLabel, rightStart + 18f, 31f, rightBadgeText)
+
+                    val out = ByteArrayOutputStream()
+                    composite.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                    pairs.add(
+                        PhaseComparisonPair(
+                            phaseKey = key,
+                            phaseTitle = title,
+                            jpegBytes = out.toByteArray()
+                        )
+                    )
+                } finally {
+                    composite.recycle()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to render side-by-side phase comparison pairs", e)
+        } finally {
+            anchorFrames.forEach { runCatching { it.recycle() } }
+        }
+        pairs
     }
 
     private fun extractFrameSafe(

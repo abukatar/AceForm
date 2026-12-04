@@ -107,6 +107,7 @@ class SwingPhaseDetectorTest {
         assertEquals(40, strongT.legDriveExtensionDeg)
         assertTrue("Expected patient Trophy hold >= 600ms, was ${strongT.trophyHoldDurationMs}", strongT.trophyHoldDurationMs >= 600L)
         assertEquals(168, strongT.contactElbowAngleDeg)
+        assertTrue("Clean bent-elbow Trophy must NOT trigger flagpole flag", !strongT.hasVerifiedFlagpoleTrophy)
         assertTrue("Prompt summary must include timing without injecting noisy 2D pixel joint angles", !strongT.toPromptSummary().contains("128°"))
         assertTrue(strongT.toPromptSummary().contains("Trophy window"))
 
@@ -268,10 +269,21 @@ class SwingPhaseDetectorTest {
         val pass1 = makePass(coilShapeRating = 1, coilRawScore = 66, anchorNote = "Cleaner Trophy bend and deeper drop than your baseline.")
         val pass2 = makePass(coilShapeRating = 3, coilRawScore = 88, anchorNote = "")
 
+        val dummyAnchor = com.example.ai.ReferenceAnchorContext(
+            strokeType = "Serve",
+            overallScore = 62,
+            stanceScore = 64,
+            unitTurnScore = 54,
+            swingPathScore = 60,
+            contactScore = 68,
+            followThroughScore = 62,
+            checkpoints = emptyList(),
+            comparisonPairs = emptyList()
+        )
         val consensus = com.example.ai.TennisAiCoachService.buildConsensusReport(
             passes = listOf(pass1, pass2),
             isServeHint = true,
-            hasReferenceAnchor = true
+            referenceAnchor = dummyAnchor
         )
 
         val mergedCoilCp = consensus.checkpoints.first { it.id == "coil_shape" }
@@ -284,6 +296,108 @@ class SwingPhaseDetectorTest {
             "Cleaner Trophy bend and deeper drop than your baseline.",
             consensus.anchorComparisonNote
         )
+    }
+
+    @Test
+    fun `blind side-by-side deltas lift pronounced trophy serve clearly above straight-arm baseline`() {
+        val baselineAnchor = com.example.ai.ReferenceAnchorContext(
+            strokeType = "Serve",
+            overallScore = 58,
+            stanceScore = 60,
+            unitTurnScore = 50,
+            swingPathScore = 58,
+            contactScore = 64,
+            followThroughScore = 56,
+            checkpoints = emptyList(),
+            comparisonPairs = emptyList()
+        )
+        val checkpoints = com.example.ai.TennisAiCoachService.CHECKPOINT_SPECS.map { spec ->
+            com.example.data.SwingCheckpoint(spec.id, spec.pillar, spec.defaultLabel, 2, "Clean club form")
+        }
+        val improvedPass = com.example.ai.ParsedCoachPass(
+            isValidSwing = true,
+            detectedStroke = "Serve",
+            summary = "Patient bent-elbow trophy and deep racket drop.",
+            anchorComparisonNote = "",
+            baselineDeltas = com.example.ai.BaselinePhaseDeltas(
+                stanceDelta = 1, // Better
+                coilDelta = 2, // MuchBetter (straight arm -> bent L-shape)
+                lagDelta = 2, // MuchBetter (shallow -> deep vertical drop)
+                contactDelta = 1, // Better
+                finishDelta = 2, // MuchBetter (upright -> full cross-body wrap)
+                coilDiff = "Right bends hitting elbow cleanly into Trophy L-shape vs straight arm on left.",
+                lagDiff = "Right drops racket vertically behind back vs shallow lag on left.",
+                finishDiff = "Right leans forward with full cross-body wrap vs flat-footed upright finish on left."
+            ),
+            rawStance = com.example.data.SubMetric("Stance & Balance", 76, "Wide athletic load"),
+            rawUnitTurn = com.example.data.SubMetric("Unit Turn & Coil", 78, "Pronounced Trophy hold"),
+            rawSwingPath = com.example.data.SubMetric("Swing Path & Lag", 78, "Deep vertical drop"),
+            rawContact = com.example.data.SubMetric("Contact Point", 75, "Tall extension"),
+            rawFollowThrough = com.example.data.SubMetric("Follow-Through", 77, "Cross-body finish"),
+            checkpoints = checkpoints,
+            strengths = listOf("Pronounced Trophy pose"),
+            improvements = emptyList(),
+            personalizedDrills = emptyList(),
+            phaseTimestampsSeconds = listOf(5.5, 6.3, 6.5, 6.8, 7.2)
+        )
+
+        val report = com.example.ai.TennisAiCoachService.buildConsensusReport(
+            passes = listOf(improvedPass),
+            isServeHint = true,
+            referenceAnchor = baselineAnchor
+        )
+
+        assertTrue(
+            "Improved serve must score at least 14 points above straight-arm baseline (58); was ${report.overallScore}",
+            report.overallScore >= baselineAnchor.overallScore + 14
+        )
+        assertTrue(
+            "Coil pillar (MuchBetter) must beat baseline (50) by >= 12 pts; was ${report.unitTurnAndCoil.score}",
+            report.unitTurnAndCoil.score >= baselineAnchor.unitTurnScore + 12
+        )
+        assertTrue(
+            "Fallback anchorComparisonNote must populate from visual phase diffs",
+            report.anchorComparisonNote.contains("Trophy L-shape")
+        )
+
+        // Similar vs Better boundary must be smooth (no harsh 10-point cliff when standalone checkpoints are strong)
+        val similarPillar = com.example.ai.TennisAiCoachService.calibratePillarAgainstBaseline(
+            standaloneScore = 72,
+            baselineScore = 60,
+            delta = 0,
+            isValidSwing = true
+        )
+        val betterPillar = com.example.ai.TennisAiCoachService.calibratePillarAgainstBaseline(
+            standaloneScore = 72,
+            baselineScore = 60,
+            delta = 1,
+            isValidSwing = true
+        )
+        assertTrue("Similar pillar must smoothly blend baseline (60) and standalone (72), was $similarPillar", similarPillar in 64..69)
+        assertTrue("Borderline Similar vs Better step must be smooth (<= 5 pts), was ${betterPillar - similarPillar}", (betterPillar - similarPillar) in 2..5)
+    }
+
+    @Test
+    fun `mergeWithAiPhaseTimestamps prevents serve Lag from collapsing onto Contact`() {
+        val fallback = com.example.ai.DetectedSwingPhases(
+            windowStartMs = 5280L,
+            windowEndMs = 7440L,
+            readyMs = 5500L,
+            coilMs = 6300L,
+            lagMs = 6520L,
+            contactMs = 6820L,
+            finishMs = 7200L,
+            detectedServeLike = true,
+            usedPoseDetection = true
+        )
+        // AI mistakenly placed Lag at 6.76s right next to Contact at 6.84s (both would display as 6.8s!)
+        val merged = SwingPhaseDetector.mergeWithAiPhaseTimestamps(
+            aiTimestampsSeconds = listOf(5.5, 6.3, 6.76, 6.84, 7.2),
+            fallback = fallback,
+            durationMs = 10_500L
+        )
+        assertEquals("Lag must be separated from Contact and use true deep drop at 6.52s", 6520L, merged[2])
+        assertTrue("Lag must precede Contact by >= 140ms", merged[3] - merged[2] >= 140L)
     }
 
     @Test
@@ -349,9 +463,73 @@ class SwingPhaseDetectorTest {
 
         val detected = SwingPhaseDetector.detectPhasesFromSamples(samples, durationMs, "Serve")
         val telemetry = detected.telemetry!!
+        assertTrue("Trophy coilMs must land on straight-arm Trophy (<= 6.0s), NOT late 6.2s pre-drop fold; was ${detected.coilMs}", detected.coilMs <= 6000L)
         assertTrue((telemetry.trophyDomElbowAngleDeg ?: 0) >= 150)
         assertTrue((telemetry.trophyMaxRaisedElbowDeg ?: 0) >= 160)
+        assertTrue("Straight-arm overhead lift must set hasVerifiedFlagpoleTrophy = true", telemetry.hasVerifiedFlagpoleTrophy)
+        assertTrue("Prompt summary should qualitatively flag flagpole Trophy", telemetry.toPromptSummary().contains("flagpole"))
         assertTrue("Prompt summary must stay timing-focused without raw 2D angle injection", !telemetry.toPromptSummary().contains("166°"))
+    }
+
+    @Test
+    fun `verified flagpole trophy guardrail caps coil_shape at Developing and blocks MuchBetter coil inflation`() {
+        val baselineAnchor = com.example.ai.ReferenceAnchorContext(
+            strokeType = "Serve",
+            overallScore = 58,
+            stanceScore = 60,
+            unitTurnScore = 54,
+            swingPathScore = 58,
+            contactScore = 62,
+            followThroughScore = 56,
+            checkpoints = emptyList(),
+            comparisonPairs = emptyList()
+        )
+        val inflatedCheckpoints = com.example.ai.TennisAiCoachService.CHECKPOINT_SPECS.map { spec ->
+            com.example.data.SwingCheckpoint(spec.id, spec.pillar, spec.defaultLabel, 2, "Solid")
+        }
+        val generousPass = com.example.ai.ParsedCoachPass(
+            isValidSwing = true,
+            detectedStroke = "Serve",
+            summary = "Serve with straight-arm lift.",
+            anchorComparisonNote = "",
+            baselineDeltas = com.example.ai.BaselinePhaseDeltas(
+                stanceDelta = 1,
+                coilDelta = 2, // Model mistakenly claimed MuchBetter despite flagpole!
+                lagDelta = 1,
+                contactDelta = 0,
+                finishDelta = 1
+            ),
+            rawStance = com.example.data.SubMetric("Stance & Balance", 74, "Good knee load"),
+            rawUnitTurn = com.example.data.SubMetric("Unit Turn & Coil", 78, "Trophy"),
+            rawSwingPath = com.example.data.SubMetric("Swing Path & Lag", 74, "Drop"),
+            rawContact = com.example.data.SubMetric("Contact Point", 72, "Reach"),
+            rawFollowThrough = com.example.data.SubMetric("Follow-Through", 74, "Wrap"),
+            checkpoints = inflatedCheckpoints,
+            strengths = listOf("Good knee load"),
+            improvements = emptyList(),
+            personalizedDrills = emptyList(),
+            phaseTimestampsSeconds = listOf(5.3, 6.0, 6.3, 6.5, 7.0)
+        )
+
+        val unguarded = com.example.ai.TennisAiCoachService.buildConsensusReport(
+            passes = listOf(generousPass),
+            isServeHint = true,
+            referenceAnchor = baselineAnchor,
+            hasVerifiedFlagpoleTrophy = false
+        )
+        val guarded = com.example.ai.TennisAiCoachService.buildConsensusReport(
+            passes = listOf(generousPass),
+            isServeHint = true,
+            referenceAnchor = baselineAnchor,
+            hasVerifiedFlagpoleTrophy = true
+        )
+
+        val guardedCoilCp = guarded.checkpoints.first { it.id == "coil_shape" }
+        assertTrue("Flagpole guardrail must cap coil_shape <= 1 (Developing), was ${guardedCoilCp.rating}", guardedCoilCp.rating <= 1)
+        assertTrue(
+            "Flagpole guardrail must drop Unit Turn & Coil significantly below unguarded MuchBetter (${unguarded.unitTurnAndCoil.score}); was ${guarded.unitTurnAndCoil.score}",
+            guarded.unitTurnAndCoil.score <= unguarded.unitTurnAndCoil.score - 10
+        )
     }
 
     @Test
